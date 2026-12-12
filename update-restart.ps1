@@ -1,14 +1,17 @@
+#Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-    Gracefully stops configured Windows game servers, installs Windows Updates, logs output, and reboots.
+    Stops configured Windows game servers, installs Windows Updates, logs output, and reboots.
 .DESCRIPTION
-    Attempts a graceful window close (with configurable timeout) before falling back to force-killing
-    each configured game server process, installs available Windows Updates via PSWindowsUpdate,
-    writes a timestamped log to $LogDir, and performs a single controlled reboot.
+    Validates PSWindowsUpdate availability before touching running game servers, runs an optional
+    -PreStopScript (e.g., RCON SaveWorld/DoExit for headless servers), sends CloseMainWindow() to
+    servers with a visible window, waits up to -GracefulWaitSeconds, and falls back to $proc.Kill()
+    for remaining processes. Installs Windows Updates with -IgnoreReboot inside try/catch so update
+    errors are logged without leaving servers stranded offline, then performs a controlled reboot.
 .NOTES
-    For dedicated servers that run headless without a main window (e.g., ARK, ASA, 7D2D, Palworld),
-    configure an RCON save/exit command prior to running this script (or via -PreStopScript) so
-    world saves flush cleanly before process termination.
+    When run as SYSTEM (Session 0) in Task Scheduler, game server windows in interactive sessions
+    have MainWindowHandle == 0. For reliable world saves on headless or Session 0 servers, pass a
+    -PreStopScript that sends RCON save/shutdown commands before process termination.
 #>
 [CmdletBinding()]
 param(
@@ -28,7 +31,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-# Ensure log directory exists before writing update output
+# Ensure log directory exists before writing output
 if (-not (Test-Path -Path $LogDir)) {
     New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
 }
@@ -39,16 +42,28 @@ function Write-Log {
     param([string]$Message)
     $entry = "[{0}] {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
     Write-Output $entry
-    Add-Content -Path $LogFile -Value $entry
+    $entry | Out-File -FilePath $LogFile -Append -Encoding utf8
 }
+
+# Verify PSWindowsUpdate is installed BEFORE stopping any live game servers
+Write-Log "Loading PSWindowsUpdate module..."
+Import-Module PSWindowsUpdate -Force
 
 # Optional pre-stop hook (e.g., RCON SaveWorld / DoExit for headless game servers)
-if (-not [string]::IsNullOrWhiteSpace($PreStopScript) -and (Test-Path -Path $PreStopScript)) {
-    Write-Log "Running pre-stop script: $PreStopScript"
-    & $PreStopScript
+if (-not [string]::IsNullOrWhiteSpace($PreStopScript)) {
+    if (Test-Path -Path $PreStopScript) {
+        Write-Log "Running pre-stop script: $PreStopScript"
+        try {
+            & $PreStopScript
+        } catch {
+            Write-Log "WARNING: Pre-stop script failed: $($_.Exception.Message)"
+        }
+    } else {
+        Write-Log "WARNING: -PreStopScript path not found (skipping): $PreStopScript"
+    }
 }
 
-# Gracefully stop configured game server processes, falling back to force kill after timeout
+# Request graceful close where a window handle is accessible, wait, then terminate remaining instances
 foreach ($procName in $ServerProcesses) {
     $processes = @(Get-Process -Name $procName -ErrorAction SilentlyContinue)
     if ($processes.Count -eq 0) {
@@ -56,16 +71,16 @@ foreach ($procName in $ServerProcesses) {
         continue
     }
 
-    Write-Log "Stopping $($processes.Count) instance(s) of $procName (graceful wait: ${GracefulWaitSeconds}s)..."
+    Write-Log "Stopping $($processes.Count) instance(s) of $procName (wait up to ${GracefulWaitSeconds}s)..."
     foreach ($proc in $processes) {
         try {
             if ($proc.MainWindowHandle -ne [IntPtr]::Zero) {
                 [void]$proc.CloseMainWindow()
             } else {
-                Stop-Process -Id $proc.Id -ErrorAction SilentlyContinue
+                Write-Log "No interactive window handle for $procName (PID $($proc.Id)); waiting for exit before termination (use -PreStopScript for RCON save/shutdown)."
             }
         } catch {
-            Write-Log "Graceful stop request failed for $procName (PID $($proc.Id)): $($_.Exception.Message)"
+            Write-Log "Graceful close request failed for $procName (PID $($proc.Id)): $($_.Exception.Message)"
         }
     }
 
@@ -96,15 +111,22 @@ foreach ($procName in $ServerProcesses) {
     }
 }
 
-# Ensure PSWindowsUpdate is available
-Write-Log "Loading PSWindowsUpdate module..."
-Import-Module PSWindowsUpdate -Force
-
-# Install updates with -IgnoreReboot so log output flushes cleanly before our controlled reboot
+# Install updates with -IgnoreReboot inside try/catch so errors are logged and reboot still proceeds
 Write-Log "Checking and installing Windows Updates..."
-Get-WindowsUpdate -Install -AcceptAll -IgnoreReboot -Verbose *>&1 | Tee-Object -FilePath $LogFile -Append
+try {
+    Get-WindowsUpdate -Install -AcceptAll -IgnoreReboot -Verbose *>&1 |
+        ForEach-Object {
+            $line = $_.ToString()
+            Write-Output $line
+            $line | Out-File -FilePath $LogFile -Append -Encoding utf8
+        }
+    Write-Log "Windows Update pass finished."
+} catch {
+    Write-Log "ERROR during Windows Update: $($_.Exception.Message)"
+    Write-Log "Proceeding with scheduled reboot so services recover cleanly."
+}
 
-Write-Log "Updates complete. Rebooting in ${PreRebootDelaySeconds} seconds..."
+Write-Log "Rebooting in ${PreRebootDelaySeconds} seconds..."
 if ($PreRebootDelaySeconds -gt 0) {
     Start-Sleep -Seconds $PreRebootDelaySeconds
 }

@@ -22,7 +22,7 @@ Customize server processes, wait timeouts, log folder, or an optional RCON pre-s
 
 ```powershell
 .\update-restart.ps1 `
-    -ServerProcesses @('ShooterGameServer', 'ArkAscendedServer', '7DaysToDieServer', 'PalServer-Win64-Shipping-Cmd') `
+    -ServerProcesses @('ShooterGameServer', 'ArkAscendedServer', 'CrossArkChat', '7DaysToDieServer', 'PalServer-Win64-Shipping-Cmd') `
     -GracefulWaitSeconds 45 `
     -LogDir 'C:\UpdateLogs' `
     -PreRebootDelaySeconds 60 `
@@ -31,9 +31,9 @@ Customize server processes, wait timeouts, log folder, or an optional RCON pre-s
 
 ## Graceful Shutdown & World Save Safety
 
-The script attempts a graceful close (`CloseMainWindow()` / `Stop-Process`) and waits up to `-GracefulWaitSeconds` (default: `30`) before falling back to `$proc.Kill()`.
+The script checks that `PSWindowsUpdate` is available *before* stopping any servers, sends `CloseMainWindow()` to server processes with a visible window, waits up to `-GracefulWaitSeconds` (default: `30`), and only then falls back to `$proc.Kill()`. Any update error is logged inside `try/catch` so the host still reboots cleanly rather than leaving servers stranded offline.
 
-> **Important for headless game servers:** Console-only game servers (such as ARK, ARK: Survival Ascended, 7 Days to Die, and Palworld) may not flush world saves on window close alone. For maximum world-save safety, pass a `-PreStopScript` that sends your servers' RCON save/shutdown commands (e.g., `SaveWorld` / `DoExit` / `shutdown`) before process termination.
+> **Important for headless & Scheduled Task (Session 0) servers:** When run as `SYSTEM` in Task Scheduler, processes running in an interactive desktop session have `MainWindowHandle == 0` (no visible window), and Windows also force-closes console apps ~5 seconds after a window close event regardless of `-GracefulWaitSeconds`. For reliable world saves on ARK, ARK: Survival Ascended, 7 Days to Die, and Palworld, pass a `-PreStopScript` that sends RCON save/shutdown commands (e.g., `SaveWorld` / `DoExit` / `shutdown`) before process termination.
 
 ## Scheduling with Windows Task Scheduler
 
